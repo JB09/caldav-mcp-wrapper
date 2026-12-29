@@ -127,8 +127,11 @@ echo "  OK: guard accepts the route host and rejects others"
 # base-image bump could silently drop. Assert the store loads, then exercise the
 # real fetch path end to end. Runs inside the container against a server bound to
 # its own loopback, so it needs no network egress and cannot flake.
+#
+# `-i` matters on every `docker exec` below: without it the heredoc never reaches
+# python, which then reads an empty script and exits 0 — a check that always passes.
 echo "==> phase 3: ICS fetch (httpx2 + system trust store)"
-docker exec -e ICS_ALLOW_PRIVATE_IPS=true -e SUBSCRIPTIONS_FILE=/tmp/smoke-subs.json \
+docker exec -i -e ICS_ALLOW_PRIVATE_IPS=true -e SUBSCRIPTIONS_FILE=/tmp/smoke-subs.json \
   "$NAME" python - <<'PY' || fail "ICS fetch check failed (see output above)"
 import ssl, threading, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -245,7 +248,7 @@ echo "  OK: header/body agreement enforced"
 # to a genuinely empty week, so it hides indefinitely. Runs against the real
 # image with a stubbed principal, so it needs no CalDAV account.
 echo "==> phase 5: calendar resolution with duplicate display names"
-docker exec -e CALDAV_USERNAME=smoke -e CALDAV_PASSWORD=smoke \
+docker exec -i -e CALDAV_USERNAME=smoke -e CALDAV_PASSWORD=smoke \
   -e SUBSCRIPTIONS_FILE=/tmp/smoke-resolve.json \
   "$NAME" python - <<'PY' || fail "calendar resolution check failed (see output above)"
 import sys
@@ -298,7 +301,7 @@ echo "  OK: name collisions resolve by component type"
 # exactly what let that through, so assert the lookup directly, against a
 # calendar that fails the way iCloud does. Stubbed, so it needs no CalDAV account.
 echo "==> phase 6: UID lookup survives a server that 412s on the UID filter"
-docker exec -e CALDAV_USERNAME=smoke -e CALDAV_PASSWORD=smoke \
+docker exec -i -e CALDAV_USERNAME=smoke -e CALDAV_PASSWORD=smoke \
   -e SUBSCRIPTIONS_FILE=/tmp/smoke-uid.json \
   "$NAME" python - <<'PY' || fail "UID lookup check failed (see output above)"
 import sys
@@ -387,5 +390,107 @@ check("the scanned object is a stored resource that can be deleted",
 sys.exit(1 if bad else 0)
 PY
 echo "  OK: UID lookup falls back to a time-range scan"
+
+# --- Phase 7: read tools return typed results --------------------------------
+# Each read tool sends its result twice: as one JSON text block, and as structured
+# content described by an output schema. The SDK rejects a result that does not
+# match its schema, so a field that turns out to be null or missing breaks a tool
+# that lists fine. Call all four through a real client, including the sparse cases.
+echo "==> phase 7: read tools return matching text and structured results"
+docker exec -i -e CALDAV_USERNAME=smoke -e CALDAV_PASSWORD=smoke \
+  -e SUBSCRIPTIONS_FILE=/tmp/smoke-typed.json \
+  "$NAME" python - <<'PY' || fail "typed result check failed (see output above)"
+import asyncio, json, sys
+
+import caldav
+from icalendar import Calendar
+
+import server
+from mcp.client import Client
+
+ICS = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//smoke//EN
+BEGIN:VEVENT
+UID:full
+SUMMARY:Match
+DTSTART:20260801T100000Z
+DTEND:20260801T110000Z
+LOCATION:Field 1
+DESCRIPTION:Bring water
+END:VEVENT
+BEGIN:VEVENT
+UID:sparse
+DTSTART;VALUE=DATE:20260802
+END:VEVENT
+END:VCALENDAR
+""".replace("\n", "\r\n")
+
+
+class FakeEvent:
+    id = "full"
+    icalendar_instance = Calendar.from_ical(ICS)
+    icalendar_component = icalendar_instance.walk("VEVENT")[0]
+
+
+class FakeCal:
+    def __init__(self, name, comps): self.url, self._n, self._c = f"https://x/{name}/", name, comps
+    def get_display_name(self): return self._n
+    def get_supported_components(self, with_fallback=False): return self._c
+    def search(self, **kwargs): return [FakeEvent()] if self._n == "Home" else []
+    def event_by_uid(self, uid):
+        if uid == "full":
+            return FakeEvent()
+        raise caldav.error.NotFoundError(uid)
+
+
+ACCOUNT = [FakeCal("Home", ["VEVENT"]), FakeCal("Empty", ["VEVENT"]),
+           FakeCal("Chores", ["VTODO"]), FakeCal("Quiet", [])]
+server._get_principal = lambda: type("P", (), {"calendars": lambda self: ACCOUNT})()
+
+# One entry as the server writes it, before any fetch, and one hand-edited one that
+# has only the keys list_calendars needs.
+with open("/tmp/smoke-typed.json", "w") as f:
+    json.dump({"subscriptions": [
+        {"id": "a", "name": "Feed", "url": "https://x/a.ics", "read_only": True,
+         "added_at": "2026-08-01T00:00:00+00:00", "last_fetch": None, "last_status": None},
+        {"id": "b", "url": "https://x/b.ics"},
+    ]}, f)
+
+WINDOW = {"start": "2026-08-01", "end": "2026-08-03"}
+CASES = [
+    ("list_calendars", {"kind": "all"}, 6),
+    ("list_events", {**WINDOW, "calendar": "Home"}, 2),
+    ("list_events", {**WINDOW, "calendar": "Empty"}, 0),
+    ("get_event", {"uid": "full", "calendar": "Home"}, "full"),
+    ("get_event", {"uid": "ghost", "calendar": "Home"}, None),
+    ("list_subscriptions", {}, 2),
+]
+
+
+async def main():
+    bad = 0
+    # The client also checks structured content against the advertised schema.
+    async with Client(server.mcp) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        for name, args, want in CASES:
+            r = await client.call_tool(name, args)
+            value = (r.structured_content or {}).get("result", "<absent>")
+            got = len(value) if isinstance(value, list) else value["uid"] if isinstance(value, dict) else value
+            ok = (
+                not r.is_error
+                and len(r.content) == 1
+                and json.loads(r.content[0].text) == value
+                and got == want
+                and tools[name].output_schema["properties"]["result"].get("type") != "string"
+            )
+            print(f"  - {name} {args}" if ok else f"  FAIL {name} {args}: {r}")
+            bad += not ok
+    return bad
+
+
+sys.exit(1 if asyncio.run(main()) else 0)
+PY
+echo "  OK: text and structured results agree"
 
 echo "==> smoke test passed"

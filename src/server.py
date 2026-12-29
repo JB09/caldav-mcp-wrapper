@@ -18,6 +18,7 @@ import logging
 import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Any, Literal, NotRequired, Required, TypedDict
 from urllib.parse import urlsplit
 
 import caldav
@@ -30,7 +31,7 @@ from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
@@ -579,12 +580,80 @@ def _tool_errors(fn):
     return wrapper
 
 
+# --- Read tool results --------------------------------------------------------
+# These become the `outputSchema` clients see. The SDK checks every result against
+# them and turns a mismatch into a tool error, so a field that can be absent or
+# null has to say so here.
+
+
+class EventInfo(TypedDict):
+    uid: str
+    summary: str
+    start: str | None
+    end: str | None
+    location: str | None
+    description: str | None
+
+
+class CalendarInfo(TypedDict):
+    name: str | None
+    url: str
+    kind: Literal["calendar", "subscription", "tasks", "unknown"]
+    read_only: bool
+    components: list[str]
+    # Subscriptions only.
+    id: NotRequired[str]
+    last_fetch: NotRequired[str | None]
+    last_status: NotRequired[str | None]
+
+
+# Read back from the pull-list file, which can be edited by hand: `url` is the only
+# key subscriptions.load() guarantees.
+class SubscriptionInfo(TypedDict, total=False):
+    url: Required[str]
+    id: str
+    name: str | None
+    read_only: bool
+    added_at: str | None
+    last_fetch: str | None
+    last_status: str | None
+
+
+class EventList(TypedDict):
+    result: list[EventInfo]
+
+
+class EventLookup(TypedDict):
+    result: EventInfo | None
+
+
+class CalendarList(TypedDict):
+    result: list[CalendarInfo]
+
+
+class SubscriptionList(TypedDict):
+    result: list[SubscriptionInfo]
+
+
+def _json_result(value: Any) -> CallToolResult:
+    """Return `value` both as JSON text and as structured content.
+
+    Built by hand rather than by returning `value`, because the SDK would then
+    split a list into one text block per item and send no text at all for None.
+    Clients that read the text expect a single JSON document.
+    """
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(value))],
+        structured_content={"result": value},
+    )
+
+
 # --- Read tools ---------------------------------------------------------------
 
 
 @mcp.tool(annotations=READ)
 @_tool_errors
-def list_calendars(kind: str = "calendar") -> str:
+def list_calendars(kind: str = "calendar") -> Annotated[CallToolResult, CalendarList]:
     """List the collections available in the connected CalDAV account.
 
     CalDAV (including iCloud) exposes Reminders/task lists as collections
@@ -660,12 +729,14 @@ def list_calendars(kind: str = "calendar") -> str:
                     "last_status": entry.get("last_status"),
                 }
             )
-    return json.dumps(result)
+    return _json_result(result)
 
 
 @mcp.tool(annotations=READ)
 @_tool_errors
-def list_events(start: str, end: str, calendar: str | None = None) -> str:
+def list_events(
+    start: str, end: str, calendar: str | None = None
+) -> Annotated[CallToolResult, EventList]:
     """List events in a calendar within a time window.
 
     Args:
@@ -686,13 +757,13 @@ def list_events(start: str, end: str, calendar: str | None = None) -> str:
     kind, resolved = _resolve_any(_resolve_target(calendar))
     if kind == "subscription":
         occurrences = subscriptions.expand_events(resolved, start_dt, end_dt)
-        return json.dumps([_summarize_component(c) for c in occurrences])
-    return json.dumps(_search_events(resolved, start_dt, end_dt))
+        return _json_result([_summarize_component(c) for c in occurrences])
+    return _json_result(_search_events(resolved, start_dt, end_dt))
 
 
 @mcp.tool(annotations=READ)
 @_tool_errors
-def get_event(uid: str, calendar: str | None = None) -> str:
+def get_event(uid: str, calendar: str | None = None) -> Annotated[CallToolResult, EventLookup]:
     """Fetch a single event by its UID.
 
     Args:
@@ -706,13 +777,13 @@ def get_event(uid: str, calendar: str | None = None) -> str:
     kind, resolved = _resolve_any(_resolve_target(calendar))
     if kind == "subscription":
         component = subscriptions.find_event(resolved, uid)
-        return json.dumps(_summarize_component(component) if component is not None else None)
+        return _json_result(_summarize_component(component) if component is not None else None)
 
     try:
         event = _find_event(resolved, uid)
     except caldav.error.NotFoundError:
-        return json.dumps(None)
-    return json.dumps(_summarize_event(event))
+        return _json_result(None)
+    return _json_result(_summarize_event(event))
 
 
 # --- Write tools --------------------------------------------------------------
@@ -898,7 +969,7 @@ def add_subscription(name: str, url: str) -> str:
 
 @mcp.tool(annotations=READ)
 @_tool_errors
-def list_subscriptions() -> str:
+def list_subscriptions() -> Annotated[CallToolResult, SubscriptionList]:
     """List the subscribed ICS feeds and their last fetch result.
 
     Returns:
@@ -906,7 +977,7 @@ def list_subscriptions() -> str:
         `last_fetch`, and `last_status`. When ALLOWED_SUBSCRIPTIONS is configured,
         only permitted feeds are returned.
     """
-    return json.dumps([e for e in subscriptions.load() if subscriptions.is_permitted(e)])
+    return _json_result([e for e in subscriptions.load() if subscriptions.is_permitted(e)])
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
