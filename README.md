@@ -36,6 +36,10 @@ Subscribed ICS feeds (see below):
 
 Times are ISO 8601. Use `YYYY-MM-DD` with `all_day: true` for whole-day events.
 
+`list_calendars`, `list_events`, `get_event` and `list_subscriptions` return their
+result twice: as one block of JSON text, and as structured content under `result`,
+with an output schema describing every field.
+
 ## Subscribed ICS calendars
 
 Apple **"subscribed calendars"** (team/league schedules, holiday feeds) are stored
@@ -225,8 +229,8 @@ Inside the image the modules live at `/app`, so commands such as
 - **Smoke test** (`scripts/smoke_test.sh`, run by CI before the push step) starts
   the built image and drives real MCP traffic at it over a non-localhost `Host`
   header: a legacy `initialize` + `tools/list`, a sessionless `2026-07-28`
-  request, ICS feed fetching, and `MCP_ALLOWED_HOSTS` accepting the route host
-  while rejecting others. A build alone cannot catch a server that binds the
+  request, ICS feed fetching, read tools returning results that match their output
+  schemas, and `MCP_ALLOWED_HOSTS` accepting the route host while rejecting others. A build alone cannot catch a server that binds the
   wrong interface, answers `421` to proxied requests, or serves only one protocol
   era — all keep `/healthz` green. Run it locally with `docker build -t
   caldav-mcp:smoke . && ./scripts/smoke_test.sh caldav-mcp:smoke`.
