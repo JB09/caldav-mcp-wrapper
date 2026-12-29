@@ -135,6 +135,10 @@ mcp = MCPServer(
     "caldav-mcp",
     title="CalDAV Calendar",
     website_url="https://github.com/JB09/caldav-mcp-wrapper",
+    # Leave logging alone. By default the SDK calls logging.basicConfig() right
+    # here at import, which turns our own basicConfig() under __main__ into a
+    # no-op and drops the timestamps, levels and logger names it asks for.
+    log_level=None,
     # `cacheScope: public` (MCP 2026-07-28) says a cached result may be shared
     # across authorization contexts. That is true here and worth being explicit
     # about, because it is the risky half of the setting: this server does not
