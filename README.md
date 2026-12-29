@@ -234,3 +234,7 @@ Inside the image the modules live at `/app`, so commands such as
   patch/minor Dependabot bumps once required checks pass; major bumps are left for
   manual review.
 - **Watchtower** (opt-in label in compose) pulls refreshed images automatically.
+
+## License
+
+[MIT](LICENSE)
